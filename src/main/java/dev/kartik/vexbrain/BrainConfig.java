@@ -50,6 +50,15 @@ public class BrainConfig {
 
     public int maxBuildCommands = 300;
     public int buildCommandsPerTick = 2;
+
+    /** true = bots build for real (walk, place blocks, fetch materials). false = instant commands. */
+    public boolean realBuilding = true;
+    /** Ticks between two blocks a bot places (20 ticks = 1 second). */
+    public int placeDelayTicks = 5;
+    /** Biggest build (in blocks) bots will do for real. */
+    public int maxBuildBlocks = 1500;
+    /** How much material a bot fetches per trip when it runs out. */
+    public int restockUnits = 64;
     public int historyTurns = 6;
 
     /** First word after /vexbot that Gemini is allowed to run. */
