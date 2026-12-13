@@ -42,7 +42,9 @@ public class BrainController {
             Actions:
             - {"do":"follow","bots":["all"]}                         bots walk with the owner
             - {"do":"guard","bots":["all"]}                          protect the owner: stay close, kill hostile mobs and anything that hurts the owner
-            - {"do":"hunt","bots":["all"],"target":"zombie"}         go and kill mobs; "target" = part of an entity name (zombie, creeper, cow, pig...). Leave target empty for any hostile mob
+            - {"do":"hunt","bots":["all"],"target":"zombie"}         bots WALK AROUND and search far and wide for that mob and kill it. "target" = part of an entity name (zombie, creeper, cow, pig...). Leave target empty for any hostile mob
+            - {"do":"gather","bots":["all"],"resource":"wood","amount":32}   bots go and mine/chop that resource themselves (wood = tree logs, stone, coal, iron, gold, diamond, copper, redstone, lapis, emerald, sand, gravel, dirt, or any block name like obsidian). They give the items to the owner when finished
+            - {"do":"deliver","bots":["all"]}                        bring everything they collected to the owner right now
             - {"do":"attack_player","bots":["all"],"target":"PlayerName"}   fight that online player (never the owner)
             - {"do":"goto","bots":["all"],"x":0,"y":64,"z":0}        walk to coordinates
             - {"do":"stop","bots":["all"]}                           stand still
@@ -62,6 +64,9 @@ public class BrainController {
             Rules:
             - If the owner is just chatting, reply with "say" and an empty actions list.
             - Prefer a few simple actions. If no bots exist (BOTS: none) and the owner wants bots, use the vexbot "spawn" action and say so.
+            - "get me 20 wood" / "chop trees" = gather wood. "mine iron" = gather iron (amount 16 if not said). "get stone" = gather stone.
+            - "kill that guy" / "kill him": look at OWNER IS LOOKING AT. If it is a player use attack_player with that name. If it is a mob use hunt with that mob type. Bots really walk to the target, never wait for it.
+            - If the owner talks to everyone ("you guys"), use "bots":["all"]. If a bot is named, only use that bot.
             - "protect me" / "guard me" = guard. "kill the zombies" = hunt with target. "come here" / "follow me" = follow. "stay" / "stop" = stop.
             - Never invent bot names. Only use names from the BOTS list.
             - Output valid JSON only.
@@ -176,7 +181,8 @@ public class BrainController {
                 sb.append("- ").append(n)
                         .append(" health=").append(Math.round(b.getHealth()))
                         .append(" distance=").append(Math.round(b.distanceTo(owner)))
-                        .append(" mode=").append(VexBrainMod.BOTS.describe(n)).append('\n');
+                        .append(" mode=").append(VexBrainMod.BOTS.describe(n))
+                        .append(" carrying=").append(VexBrainMod.BOTS.haulSize(n)).append('\n');
             }
         }
 
@@ -197,8 +203,33 @@ public class BrainController {
             if (p != owner && !botNames.contains(n)) others.add(n);
         }
         sb.append("OTHER PLAYERS ONLINE: ").append(others.isEmpty() ? "none" : String.join(", ", others)).append('\n');
+        sb.append("OWNER IS LOOKING AT: ").append(lookingAt(owner, botNames)).append('\n');
         sb.append("OWNER SAYS: ").append(text);
         return sb.toString();
+    }
+
+    private String lookingAt(ServerPlayer owner, Set<String> botNames) {
+        Vec3 eye = owner.getEyePosition();
+        Vec3 look = owner.getLookAngle();
+        LivingEntity best = null;
+        double bestDot = 0.96;
+        List<LivingEntity> near = owner.level().getEntitiesOfClass(LivingEntity.class,
+                owner.getBoundingBox().inflate(40), x -> x.isAlive() && x != owner);
+        for (LivingEntity cand : near) {
+            if (cand instanceof ServerPlayer sp && botNames.contains(sp.getName().getString())) continue;
+            Vec3 to = cand.getBoundingBox().getCenter().subtract(eye);
+            double len = to.length();
+            if (len < 0.5) continue;
+            double dot = to.scale(1.0 / len).dot(look);
+            if (dot > bestDot) {
+                bestDot = dot;
+                best = cand;
+            }
+        }
+        if (best == null) return "nothing";
+        long dist = Math.round(best.distanceTo(owner));
+        if (best instanceof ServerPlayer sp) return "player " + sp.getName().getString() + " (" + dist + " blocks)";
+        return best.getType().getDescriptionId().replace("entity.minecraft.", "") + " (" + dist + " blocks)";
     }
 
     // ------------------------------------------------------------------ applying the answer
@@ -221,6 +252,8 @@ public class BrainController {
                 case "hunt", "attack_mobs" -> order(server, a, BotManager.Mode.HUNT, huntFilter(str(a, "target")), notes);
                 case "attack_player" -> attackPlayer(server, owner, a, notes);
                 case "goto" -> gotoAction(server, owner, a, notes);
+                case "gather", "mine", "chop" -> gatherAction(server, a, notes);
+                case "deliver", "give" -> order(server, a, BotManager.Mode.DELIVER, "", notes);
                 case "stop" -> order(server, a, BotManager.Mode.IDLE, "", notes);
                 case "vexbot" -> vexbot(server, owner, a, notes);
                 case "build" -> build(server, owner, a, notes);
@@ -258,6 +291,19 @@ public class BrainController {
             return;
         }
         order(server, a, BotManager.Mode.ATTACK, p.getName().getString(), notes);
+    }
+
+    private void gatherAction(MinecraftServer server, JsonObject a, List<String> notes) {
+        List<String> names = VexBrainMod.BOTS.resolve(server, a);
+        if (names.isEmpty()) {
+            noBots(notes);
+            return;
+        }
+        String res = str(a, "resource");
+        if (res.isBlank()) res = str(a, "target");
+        if (res.isBlank()) res = "wood";
+        int amount = (int) num(a, "amount", 16);
+        for (String n : names) VexBrainMod.BOTS.setGather(n, res, amount);
     }
 
     private void gotoAction(MinecraftServer server, ServerPlayer owner, JsonObject a, List<String> notes) {
