@@ -33,11 +33,31 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * Finds the bots and gives them behaviours (follow / guard / hunt / attack / goto / gather / deliver),
- * and runs queued build jobs a few commands per tick.
+ * Finds the bots and gives them behaviours (follow / guard / hunt / attack / goto / gather / deliver / build),
+ * and runs queued instant build jobs a few commands per tick.
  */
 public class BotManager {
-    public enum Mode { IDLE, FOLLOW, GUARD, HUNT, ATTACK, GOTO, GATHER, DELIVER }
+    public enum Mode { IDLE, FOLLOW, GUARD, HUNT, ATTACK, GOTO, GATHER, DELIVER, BUILD }
+
+    /** One block a bot has to place (absolute world coordinates, block id with optional [states]). */
+    public record Placement(int x, int y, int z, String block) {}
+
+    private record Mat(String key, String gather, int perBlock) {}
+
+    private static class BuildJob {
+        final String name;
+        final ArrayDeque<Placement> queue;
+        final int total;
+        int placed;
+        int active;
+        boolean announced;
+
+        BuildJob(String name, ArrayDeque<Placement> queue) {
+            this.name = name;
+            this.queue = queue;
+            this.total = queue.size();
+        }
+    }
 
     private static class State {
         String name = "";
@@ -63,6 +83,13 @@ public class BotManager {
         final Set<Long> blacklist = new HashSet<>();
         final List<ItemStack> haul = new ArrayList<>();
 
+        // building
+        boolean restocking;
+        Placement current;
+        int giveUps;
+        long nextPlace;
+        final Map<String, Integer> stock = new HashMap<>();
+
         void resetWork() {
             stuck = 0;
             wanderTicks = 0;
@@ -79,10 +106,12 @@ public class BotManager {
     private final Map<String, State> states = new HashMap<>();
     private final ArrayDeque<Job> jobs = new ArrayDeque<>();
     private long tickCount;
+    private BuildJob realJob;
 
     public void clear() {
         states.clear();
         jobs.clear();
+        realJob = null;
     }
 
     private State state(String botName) {
@@ -136,6 +165,7 @@ public class BotManager {
 
     public void setMode(String botName, Mode mode, String filter) {
         State st = state(botName);
+        leaveBuild(st);
         st.mode = mode;
         st.filter = filter == null ? "" : filter;
         st.resetWork();
@@ -143,6 +173,7 @@ public class BotManager {
 
     public void setGoto(String botName, Vec3 goal) {
         State st = state(botName);
+        leaveBuild(st);
         st.mode = Mode.GOTO;
         st.goal = goal;
         st.resetWork();
@@ -150,6 +181,7 @@ public class BotManager {
 
     public void setGather(String botName, String resource, int amount) {
         State st = state(botName);
+        leaveBuild(st);
         st.mode = Mode.GATHER;
         st.filter = normalize(resource);
         st.goalAmount = Math.max(1, Math.min(512, amount));
@@ -160,6 +192,7 @@ public class BotManager {
 
     public void stopAll() {
         for (State s : states.values()) {
+            leaveBuild(s);
             s.mode = Mode.IDLE;
             s.target = null;
         }
@@ -170,6 +203,10 @@ public class BotManager {
         if (st == null) return "IDLE";
         String extra = "";
         if (st.mode == Mode.GATHER) extra = "(" + st.filter + " " + st.gathered + "/" + st.goalAmount + ")";
+        else if (st.mode == Mode.BUILD && realJob != null) {
+            extra = "(" + realJob.name + " " + realJob.placed + "/" + realJob.total
+                    + (st.restocking ? ", fetching " + st.filter : "") + ")";
+        }
         else if (!st.filter.isEmpty()) extra = "(" + st.filter + ")";
         return st.mode + extra;
     }
@@ -255,11 +292,13 @@ public class BotManager {
             }
             case GATHER -> gather(bot, owner, st);
             case DELIVER -> deliverTick(bot, owner, st);
+            case BUILD -> buildTick(server, bot, owner, st);
             default -> { }
         }
 
         // Walked into a wall while searching/gathering: dig through it.
-        if (st.stuck > 14 && cfg.botsCanDig && (st.mode == Mode.GATHER || st.mode == Mode.HUNT)) {
+        if (st.stuck > 14 && cfg.botsCanDig && (st.mode == Mode.GATHER || st.mode == Mode.HUNT
+                || (st.mode == Mode.BUILD && st.restocking))) {
             digForward(bot, st);
             st.stuck = 0;
             st.wanderTicks = 0;
@@ -412,7 +451,7 @@ public class BotManager {
         ServerLevel level = (ServerLevel) bot.level();
 
         if (st.gathered >= st.goalAmount) {
-            finishGather(bot, owner, st, "done, collected " + st.gathered + " " + st.filter + ".");
+            finishGather(bot, owner, st, "done, collected " + st.gathered + " " + st.filter + ".", false);
             return;
         }
 
@@ -426,7 +465,7 @@ public class BotManager {
                 // nothing close: walk around and look
                 wander(bot, owner, st);
                 if (++st.searchTicks > cfg.searchGiveUpTicks) {
-                    finishGather(bot, owner, st, "I couldn't find more " + st.filter + " (got " + st.gathered + ").");
+                    finishGather(bot, owner, st, "I couldn't find more " + st.filter + " (got " + st.gathered + ").", true);
                 }
                 return;
             }
@@ -497,9 +536,24 @@ public class BotManager {
         st.mineProgress = 0;
     }
 
-    private void finishGather(ServerPlayer bot, ServerPlayer owner, State st, String msg) {
-        BrainController.tell(owner, st.name + ": " + msg);
+    private void finishGather(ServerPlayer bot, ServerPlayer owner, State st, String msg, boolean gaveUp) {
         st.target = null;
+        if (st.mode == Mode.BUILD) {
+            // gathering for a build: keep the materials and go back to building
+            absorbHaul(st);
+            st.restocking = false;
+            if (gaveUp) {
+                st.giveUps++;
+                BrainController.tell(owner, st.name + ": " + msg);
+                if (st.giveUps >= 2) {
+                    abandonBuild(st);
+                    st.mode = Mode.FOLLOW;
+                    BrainController.tell(owner, st.name + " stopped building (no more material nearby).");
+                }
+            }
+            return;
+        }
+        BrainController.tell(owner, st.name + ": " + msg);
         st.mode = (BrainConfig.get().autoDeliver && !st.haul.isEmpty()) ? Mode.DELIVER : Mode.FOLLOW;
     }
 
@@ -645,7 +699,249 @@ public class BotManager {
         BrainController.tell(owner, sb.toString());
     }
 
-    // ------------------------------------------------------------------ building
+    // ------------------------------------------------------------------ real building
+
+    private static final Mat WOOD = new Mat("wood", "wood", 4);
+    private static final Mat STONE = new Mat("stone", "stone", 1);
+    private static final Mat SAND = new Mat("sand", "sand", 1);
+    private static final Mat DIRT = new Mat("dirt", "dirt", 1);
+    private static final Mat GRAVEL = new Mat("gravel", "gravel", 1);
+    private static final List<String> WOODS = List.of("oak", "spruce", "birch", "jungle", "acacia",
+            "dark_oak", "mangrove", "cherry", "pale_oak", "bamboo");
+
+    /** Start a build that the given bots do block by block. */
+    public void startRealBuild(String name, List<Placement> placements, List<String> botNames) {
+        BuildJob job = new BuildJob(name, new ArrayDeque<>(placements));
+        job.active = botNames.size();
+        realJob = job;
+        for (String n : botNames) {
+            State st = state(n);
+            st.mode = Mode.BUILD;
+            st.filter = "";
+            st.resetWork();
+            st.restocking = false;
+            st.current = null;
+            st.giveUps = 0;
+            absorbHaul(st);
+        }
+    }
+
+    private void leaveBuild(State st) {
+        if (st.mode == Mode.BUILD) abandonBuild(st);
+    }
+
+    private void abandonBuild(State st) {
+        if (realJob != null) {
+            if (st.current != null) realJob.queue.addFirst(st.current);
+            realJob.active--;
+        }
+        st.current = null;
+        st.restocking = false;
+    }
+
+    private void buildTick(MinecraftServer server, ServerPlayer bot, ServerPlayer owner, State st) {
+        BrainConfig cfg = BrainConfig.get();
+        BuildJob job = realJob;
+        if (job == null) {
+            st.mode = Mode.FOLLOW;
+            return;
+        }
+        if (st.restocking) {
+            gather(bot, owner, st);
+            return;
+        }
+        ServerLevel level = (ServerLevel) bot.level();
+
+        if (st.current == null) {
+            st.current = job.queue.poll();
+            if (st.current == null) {
+                st.mode = Mode.FOLLOW;
+                job.active--;
+                if (job.active <= 0 && !job.announced) {
+                    job.announced = true;
+                    BrainController.tell(owner, "Finished building " + job.name + "!");
+                }
+                return;
+            }
+        }
+
+        Placement p = st.current;
+        BlockPos pos = new BlockPos(p.x(), p.y(), p.z());
+        boolean air = isAirId(p.block());
+
+        if (!level.hasChunkAt(pos)) {
+            moveToward(bot, st, Vec3.atCenterOf(pos), 0.3, 3.0);
+            return;
+        }
+
+        // already there? skip
+        BlockState here = level.getBlockState(pos);
+        if (air ? here.isAir() : sameBlock(here, p.block())) {
+            job.placed++;
+            st.current = null;
+            return;
+        }
+
+        // out of material? go and get some
+        Mat m = air ? null : materialFor(p.block());
+        if (m != null && st.stock.getOrDefault(m.key(), 0) < 1) {
+            absorbHaul(st);
+            if (st.stock.getOrDefault(m.key(), 0) < 1) {
+                startRestock(owner, st, job, m);
+                return;
+            }
+        }
+
+        Vec3 c = Vec3.atCenterOf(pos);
+
+        // do not stand inside the block we are about to place
+        BlockPos feet = bot.blockPosition();
+        if (!air && (feet.equals(pos) || feet.above().equals(pos))) {
+            double ax = bot.getX() - c.x;
+            double az = bot.getZ() - c.z;
+            double len = Math.sqrt(ax * ax + az * az);
+            if (len < 0.05) {
+                ax = 1;
+                az = 0;
+                len = 1;
+            }
+            moveToward(bot, st, bot.position().add(ax / len * 3, 0, az / len * 3), 0.3, 0.1);
+            return;
+        }
+
+        // walk close enough (or hop on top of the structure for high or unreachable blocks)
+        double d = bot.getEyePosition().distanceTo(c);
+        if (d > 4.3) {
+            boolean high = c.y - bot.getY() > 3.0;
+            if (!high && st.stuck <= 20) {
+                if (!moveToward(bot, st, c, 0.3, 3.0)) return;
+            }
+            BlockPos above = pos.above();
+            if (level.getBlockState(above).isAir() && level.getBlockState(above.above()).isAir()) {
+                bot.setPos(c.x, pos.getY() + 1.0, c.z);
+                st.vy = 0;
+                st.stuck = 0;
+            } else {
+                // cannot reach it right now, try again later
+                job.queue.addLast(p);
+                st.current = null;
+                return;
+            }
+        } else {
+            moveToward(bot, st, bot.position(), 0.2, 0.5); // just gravity
+        }
+
+        if (tickCount < st.nextPlace) return;
+
+        double fx = c.x - bot.getX();
+        double fz = c.z - bot.getZ();
+        float yaw = (float) (Math.toDegrees(Math.atan2(fz, fx)) - 90.0);
+        bot.setYRot(yaw);
+        bot.setYHeadRot(yaw);
+        bot.swing(InteractionHand.MAIN_HAND);
+
+        String cmd = air
+                ? "setblock " + p.x() + " " + p.y() + " " + p.z() + " air destroy"
+                : "setblock " + p.x() + " " + p.y() + " " + p.z() + " " + p.block();
+        try {
+            server.getCommands().performPrefixedCommand(
+                    server.createCommandSourceStack().withLevel(level).withSuppressedOutput(), cmd);
+        } catch (Exception ex) {
+            VexBrainMod.LOG.warn("Placing block failed: {}", cmd, ex);
+        }
+        if (m != null) st.stock.merge(m.key(), -1, Integer::sum);
+        job.placed++;
+        st.current = null;
+        st.nextPlace = tickCount + Math.max(1, cfg.placeDelayTicks);
+    }
+
+    private void startRestock(ServerPlayer owner, State st, BuildJob job, Mat m) {
+        int remaining = 0;
+        if (st.current != null && !isAirId(st.current.block())) {
+            Mat cm = materialFor(st.current.block());
+            if (cm != null && cm.key().equals(m.key())) remaining++;
+        }
+        for (Placement q : job.queue) {
+            if (isAirId(q.block())) continue;
+            Mat qm = materialFor(q.block());
+            if (qm != null && qm.key().equals(m.key())) remaining++;
+        }
+        int share = Math.max(8, remaining / Math.max(1, job.active));
+        int units = Math.min(Math.max(8, BrainConfig.get().restockUnits), share);
+        int blocks = (int) Math.ceil(units / (double) m.perBlock());
+
+        st.restocking = true;
+        st.filter = m.gather();
+        st.goalAmount = Math.max(1, blocks);
+        st.gathered = 0;
+        st.blacklist.clear();
+        st.resetWork();
+        BrainController.tell(owner, st.name + " is out of " + m.key() + ", going to get more.");
+    }
+
+    /** Turn collected items into building stock (1 log = 4 planks). */
+    private void absorbHaul(State st) {
+        Iterator<ItemStack> it = st.haul.iterator();
+        while (it.hasNext()) {
+            ItemStack s = it.next();
+            String d = s.getItem().getDescriptionId().toLowerCase(Locale.ROOT);
+            String name = d.substring(d.lastIndexOf('.') + 1);
+            String key = null;
+            int per = 1;
+            if (name.endsWith("_log")) {
+                key = "wood";
+                per = 4;
+            } else if (name.endsWith("_planks")) {
+                key = "wood";
+            } else if (name.equals("cobblestone") || name.equals("stone") || name.equals("cobbled_deepslate")) {
+                key = "stone";
+            } else if (name.equals("sand") || name.equals("red_sand")) {
+                key = "sand";
+            } else if (name.equals("dirt") || name.equals("grass_block") || name.equals("coarse_dirt")) {
+                key = "dirt";
+            } else if (name.equals("gravel")) {
+                key = "gravel";
+            }
+            if (key != null) {
+                st.stock.merge(key, s.getCount() * per, Integer::sum);
+                it.remove();
+            }
+        }
+    }
+
+    private static String idName(String id) {
+        String n = id.toLowerCase(Locale.ROOT);
+        int br = n.indexOf('[');
+        if (br >= 0) n = n.substring(0, br);
+        int c = n.indexOf(':');
+        if (c >= 0) n = n.substring(c + 1);
+        return n;
+    }
+
+    private static boolean isAirId(String id) {
+        String n = idName(id);
+        return n.equals("air") || n.equals("cave_air") || n.equals("void_air");
+    }
+
+    private static boolean sameBlock(BlockState here, String id) {
+        String d = here.getBlock().getDescriptionId().toLowerCase(Locale.ROOT);
+        return d.substring(d.lastIndexOf('.') + 1).equals(idName(id));
+    }
+
+    /** What the bots must collect to place this block. null = free (air, torches, etc). */
+    private static Mat materialFor(String id) {
+        String n = idName(id);
+        if (isAirId(id)) return null;
+        for (String w : WOODS) if (n.contains(w + "_")) return WOOD;
+        if (n.contains("glass") || n.contains("sandstone") || n.equals("sand") || n.equals("red_sand")) return SAND;
+        if (n.equals("gravel")) return GRAVEL;
+        if (n.equals("dirt") || n.equals("grass_block") || n.equals("coarse_dirt")) return DIRT;
+        if (n.contains("stone") || n.contains("brick") || n.contains("andesite") || n.contains("diorite")
+                || n.contains("granite") || n.contains("deepslate") || n.contains("tuff")) return STONE;
+        return null;
+    }
+
+    // ------------------------------------------------------------------ instant building
 
     private void runBuild(MinecraftServer server) {
         Job job = jobs.peek();
