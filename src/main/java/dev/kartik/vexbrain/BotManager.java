@@ -1123,7 +1123,7 @@ public class BotManager {
     // ---- REAL AI BRAIN: no features, no hard-coded list. AI decides ANYTHING ----
     // How it works: you say ANYTHING -> bot sends it to Gemini AI -> Gemini returns Minecraft commands -> bot runs them.
     // Example you never programmed: "make a rollercoaster around my palace" -> Gemini invents the commands -> bot builds it.
-    // To turn it on: put your Gemini API key in BrainConfig (geminiApiKey). Get free key from AI Studio.
+    // To turn it on: put your Gemini API key in BrainConfig (apiKey). Get free key from AI Studio.
 
     public void doAnythingAI(MinecraftServer server, String botName, String rawCommand, ServerPlayer owner) {
         if (server == null || owner == null) return;
@@ -1163,7 +1163,7 @@ public class BotManager {
 
     private String askGemini(String want, ServerPlayer owner) throws Exception {
         String apiKey = "";
-        try { apiKey = BrainConfig.get().geminiApiKey; } catch (Exception ignored) { }
+        try { apiKey = BrainConfig.get().resolveKey(); } catch (Exception ignored) { }
         if (apiKey == null || apiKey.isEmpty() || apiKey.equals("PUT-YOUR-KEY-HERE")) throw new Exception("no key");
         String prompt = "You are a Minecraft bot. Player at " + owner.blockPosition().toShortString() + " says: \"" + want.replace("\"", "'") + "\". "
             + "Return ONLY JSON: {\"say\":\"short reply\",\"commands\":[\"minecraft commands to do it\"]}. "
@@ -1171,7 +1171,7 @@ public class BotManager {
             + "For animals use summon, for items use give @p, for building use setblock/fill, for weather/time use weather/time commands. "
             + "If impossible, return {\"say\":\"can't do that\",\"commands\":[]}. No markdown, no extra text.";
         String body = "{\"contents\":[{\"parts\":[{\"text\":" + jsonEscape(prompt) + "}]}]}";
-        java.net.URL url = new java.net.URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + apiKey);
+        java.net.URL url = new java.net.URL("https://generativelanguage.googleapis.com/v1beta/models/" + BrainConfig.get().model + ":generateContent?key=" + apiKey);
         java.net.HttpURLConnection con = (java.net.HttpURLConnection) url.openConnection();
         con.setRequestMethod("POST");
         con.setRequestProperty("Content-Type", "application/json");
