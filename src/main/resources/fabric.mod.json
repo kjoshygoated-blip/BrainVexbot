@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "vexbrain",
+  "version": "${version}",
+  "name": "VexBot Brain",
+  "description": "Gemini-powered brain for VexBot. Talk in chat and your bots follow, guard, hunt mobs, fight and build for you.",
+  "authors": ["kartikdebest"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["dev.kartik.vexbrain.VexBrainMod"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
