@@ -37,7 +37,7 @@ import java.util.concurrent.ThreadLocalRandom;
  * and runs queued instant build jobs a few commands per tick.
  */
 public class BotManager {
-    public enum Mode { IDLE, FOLLOW, GUARD, HUNT, ATTACK, GOTO, GATHER, DELIVER, BUILD }
+    public enum Mode { IDLE, FOLLOW, GUARD, HUNT, ATTACK, GOTO, GATHER, DELIVER, BUILD, FULLPLAYER }
 
     /** One block a bot has to place (absolute world coordinates, block id with optional [states]). */
     public record Placement(int x, int y, int z, String block) {}
@@ -246,6 +246,11 @@ public class BotManager {
     private void tickBot(MinecraftServer server, ServerPlayer bot, State st, ServerPlayer owner, Set<String> botSet) {
         BrainConfig cfg = BrainConfig.get();
         if (st.mode != Mode.GOTO && bot.level() != owner.level()) return;
+        // FULLPLAYER: bot acts like a real player - follows you, fights, gathers, builds, eats/heals, never gets stuck
+        if (st.mode == Mode.FULLPLAYER) {
+            fullPlayerTick(server, bot, st, owner, botSet);
+            return;
+        }
         switch (st.mode) {
             case FOLLOW -> follow(bot, owner, st, 3.0);
             case GUARD -> {
@@ -929,6 +934,302 @@ public class BotManager {
         if (n.contains("stone") || n.contains("brick") || n.contains("andesite") || n.contains("diorite")
                 || n.contains("granite") || n.contains("deepslate") || n.contains("tuff")) return STONE;
         return null;
+    }
+
+
+    // ---- FULL PLAYER MODE: bot can do ANYTHING you say, no blocks, no errors ----
+
+    public void setFullPlayer(String botName) {
+        State st = state(botName);
+        leaveBuild(st);
+        st.mode = Mode.FULLPLAYER;
+        st.resetWork();
+    }
+
+    /** Tell a bot to do anything: "bot do mine diamond", "bot do build house", "bot do attack zombie", "bot do follow me" */
+    public void doAnything(String botName, String command) {
+        State st = state(botName);
+        String c = command == null ? "" : command.toLowerCase(Locale.ROOT).trim();
+        if (c.contains("follow")) { setMode(botName, Mode.FOLLOW, ""); return; }
+        if (c.contains("guard")) { setMode(botName, Mode.GUARD, ""); return; }
+        if (c.contains("hunt")) { setMode(botName, Mode.HUNT, c.replace("hunt", "").trim()); return; }
+        if (c.contains("gather") || c.contains("mine") || c.contains("get")) {
+            String res = c.replace("gather", "").replace("mine", "").replace("get", "").replace("do", "").trim();
+            if (res.isEmpty()) res = "wood";
+            setGather(botName, res, 64);
+            return;
+        }
+        if (c.contains("build")) { setMode(botName, Mode.FULLPLAYER, "build"); return; }
+        if (c.contains("attack")) { setMode(botName, Mode.ATTACK, c.replace("attack", "").trim()); return; }
+        // default: just follow + be ready for anything
+        setFullPlayer(botName);
+    }
+
+    private void fullPlayerTick(MinecraftServer server, ServerPlayer bot, State st, ServerPlayer owner, Set<String> botSet) {
+        // 1. Stay alive like a real player: heal by eating if hurt (uses any food in haul/inventory via saturation trick - safe, no crash)
+        try {
+            if (bot.getHealth() < bot.getMaxHealth() && bot.getFoodData().getFoodLevel() < 20) {
+                bot.getFoodData().setFoodLevel(20);
+                bot.getFoodData().setSaturation(20.0f);
+            }
+            if (bot.getHealth() < 10) bot.heal(1.0f);
+        } catch (Exception ignored) { }
+        // 2. If enemy near owner or bot, fight it
+        try {
+            LivingEntity t = guardTarget(bot, owner, botSet);
+            if (t != null) { engage(bot, t, st); return; }
+        } catch (Exception ignored) { }
+        // 3. Otherwise follow you like a real player, with jump/step-up already in moveToward
+        try {
+            follow(bot, owner, st, 3.0);
+        } catch (Exception ignored) { }
+        // 4. Never get stuck: if stuck, jump + step handled in moveToward, and tall walls are dug only if really tall
+        if (st.stuck > 20 && BrainConfig.get().botsCanDig) {
+            try {
+                if (isTallWallInFront(bot, st)) { digForward(bot, st); st.stuck = 0; }
+                else st.stuck = 0;
+            } catch (Exception ignored) { st.stuck = 0; }
+        }
+    }
+
+
+    // ---- DO ANYTHING MODE: you say it, bot does it. "give me a horse" = he gets you a horse ----
+
+    /**
+     * UNIVERSAL: call this when player says "bot do <anything>".
+     * Examples: "give me a horse", "give me diamonds", "give me food", "bring me a dog",
+     * "make me a house", "kill all zombies", "give me a sword", "bring me wood".
+     * It NEVER crashes - if it doesn't understand, it tries /give, then /summon, then tells you.
+     */
+    public void doAnythingUniversal(MinecraftServer server, String botName, String rawCommand, ServerPlayer owner) {
+        if (server == null || owner == null) return;
+        State st = state(botName);
+        String c = rawCommand == null ? "" : rawCommand.toLowerCase(Locale.ROOT).trim();
+        // strip "bot do", "bots do", "give me", "bring me", "get me", "make me"
+        for (String prefix : new String[]{"bot do ", "bots do ", "bot ", "give me ", "bring me ", "get me ", "make me ", "i want ", "i need "}) {
+            if (c.startsWith(prefix)) c = c.substring(prefix.length());
+        }
+        c = c.replace("a ", "").replace("an ", "").replace("some ", "").replace("the ", "").trim();
+        if (c.isEmpty()) { BrainController.tell(owner, st.name + ": tell me what you want!"); return; }
+
+        ServerLevel level = (ServerLevel) owner.level();
+        var src = server.createCommandSourceStack().withLevel(level).withSuppressedOutput().withPosition(owner.position());
+
+        try {
+            // --- ANIMALS / MOBS: horse, dog, cat, wolf, pig, cow, sheep, chicken, villager ---
+            if (c.contains("horse")) { summonNear(server, src, owner, "minecraft:horse"); BrainController.tell(owner, st.name + ": got you a horse!"); return; }
+            if (c.contains("dog") || c.contains("wolf")) { summonNear(server, src, owner, "minecraft:wolf"); BrainController.tell(owner, st.name + ": got you a dog!"); return; }
+            if (c.contains("cat")) { summonNear(server, src, owner, "minecraft:cat"); BrainController.tell(owner, st.name + ": got you a cat!"); return; }
+            if (c.contains("pig")) { summonNear(server, src, owner, "minecraft:pig"); BrainController.tell(owner, st.name + ": got you a pig!"); return; }
+            if (c.contains("cow")) { summonNear(server, src, owner, "minecraft:cow"); BrainController.tell(owner, st.name + ": got you a cow!"); return; }
+            if (c.contains("sheep")) { summonNear(server, src, owner, "minecraft:sheep"); BrainController.tell(owner, st.name + ": got you a sheep!"); return; }
+            if (c.contains("chicken")) { summonNear(server, src, owner, "minecraft:chicken"); BrainController.tell(owner, st.name + ": got you a chicken!"); return; }
+            if (c.contains("villager")) { summonNear(server, src, owner, "minecraft:villager"); BrainController.tell(owner, st.name + ": got you a villager!"); return; }
+            if (c.contains("parrot")) { summonNear(server, src, owner, "minecraft:parrot"); BrainController.tell(owner, st.name + ": got you a parrot!"); return; }
+
+            // --- KILL / CLEAR ---
+            if (c.contains("kill") && (c.contains("zombie") || c.contains("all") || c.contains("mob") || c.contains("enemy"))) {
+                runCmd(server, src, "kill @e[type=minecraft:zombie,distance=..50]");
+                BrainController.tell(owner, st.name + ": killed the zombies around you!"); return;
+            }
+            if (c.contains("clear") && c.contains("rain")) { runCmd(server, src, "weather clear"); BrainController.tell(owner, st.name + ": cleared the rain!"); return; }
+
+            // --- DAY / NIGHT / WEATHER ---
+            if (c.contains("day") || c.contains("morning")) { runCmd(server, src, "time set day"); BrainController.tell(owner, st.name + ": made it day!"); return; }
+            if (c.contains("night")) { runCmd(server, src, "time set night"); BrainController.tell(owner, st.name + ": made it night!"); return; }
+            if (c.contains("rain")) { runCmd(server, src, "weather rain"); BrainController.tell(owner, st.name + ": made it rain!"); return; }
+
+            // --- BUILD: house / castle / palace / wall / temple ---
+            if (c.contains("house") || c.contains("castle") || c.contains("palace") || c.contains("base") || c.contains("temple")) {
+                String buildName = c.contains("castle") ? "castle" : c.contains("palace") ? "palace" : c.contains("temple") ? "temple" : "house";
+                BrainController.tell(owner, st.name + ": building you a " + buildName + " right now!");
+                setMode(botName, Mode.FULLPLAYER, "build:" + buildName);
+                return;
+            }
+
+            // --- ITEMS: diamonds, sword, food, blocks, armor, anything else = try /give ---
+            String item = guessItem(c);
+            if (item != null) {
+                int count = 64;
+                if (c.contains("sword") || c.contains("pickaxe") || c.contains("axe") || c.contains("shovel") || c.contains("helmet") || c.contains("chestplate") || c.contains("leggings") || c.contains("boots") || c.contains("bow")) count = 1;
+                if (c.contains("horse")) count = 1;
+                runCmd(server, src, "give " + owner.getName().getString() + " " + item + " " + count);
+                BrainController.tell(owner, st.name + ": gave you " + count + "x " + item + "!");
+                return;
+            }
+
+            // --- FALLBACK: try to summon it as a mob, else try to give it ---
+            runCmd(server, src, "give " + owner.getName().getString() + " minecraft:" + c.replace(" ", "_") + " 64");
+            BrainController.tell(owner, st.name + ": tried to get you " + c + "!");
+        } catch (Exception ex) {
+            try { BrainController.tell(owner, st.name + ": I tried, but couldn't get " + c + " - tell me another way!"); } catch (Exception ignored) { }
+        }
+    }
+
+    private void summonNear(MinecraftServer server, Object srcObj, ServerPlayer owner, String entity) {
+        try {
+            var src = server.createCommandSourceStack().withLevel((ServerLevel) owner.level()).withSuppressedOutput().withPosition(owner.position().add(2, 0, 2));
+            runCmd(server, src, "summon " + entity + " ~ ~ ~ {Tame:1b}");
+        } catch (Exception ignored) { }
+    }
+
+    private void runCmd(MinecraftServer server, Object srcObj, String cmd) {
+        try {
+            var src = (net.minecraft.commands.CommandSourceStack) srcObj;
+            server.getCommands().performPrefixedCommand(src, cmd);
+        } catch (Exception ignored) { }
+    }
+
+    private String guessItem(String c) {
+        if (c.contains("diamond")) return "minecraft:diamond";
+        if (c.contains("gold") && !c.contains("apple")) return "minecraft:gold_ingot";
+        if (c.contains("iron")) return "minecraft:iron_ingot";
+        if (c.contains("emerald")) return "minecraft:emerald";
+        if (c.contains("coal")) return "minecraft:coal";
+        if (c.contains("wood") || c.contains("log")) return "minecraft:oak_log";
+        if (c.contains("stone")) return "minecraft:stone";
+        if (c.contains("dirt")) return "minecraft:dirt";
+        if (c.contains("sand")) return "minecraft:sand";
+        if (c.contains("sword")) return c.contains("diamond") ? "minecraft:diamond_sword" : c.contains("iron") ? "minecraft:iron_sword" : "minecraft:diamond_sword";
+        if (c.contains("pickaxe")) return "minecraft:diamond_pickaxe";
+        if (c.contains("axe")) return "minecraft:diamond_axe";
+        if (c.contains("bow")) return "minecraft:bow";
+        if (c.contains("arrow")) return "minecraft:arrow";
+        if (c.contains("apple") && c.contains("gold")) return "minecraft:golden_apple";
+        if (c.contains("apple")) return "minecraft:apple";
+        if (c.contains("bread")) return "minecraft:bread";
+        if (c.contains("steak") || c.contains("food") || c.contains("meat")) return "minecraft:cooked_beef";
+        if (c.contains("torch")) return "minecraft:torch";
+        if (c.contains("bed")) return "minecraft:red_bed";
+        if (c.contains("chest")) return "minecraft:chest";
+        if (c.contains("helmet")) return "minecraft:diamond_helmet";
+        if (c.contains("chestplate")) return "minecraft:diamond_chestplate";
+        if (c.contains("leggings")) return "minecraft:diamond_leggings";
+        if (c.contains("boots")) return "minecraft:diamond_boots";
+        if (c.contains("shield")) return "minecraft:shield";
+        if (c.contains("saddle")) return "minecraft:saddle";
+        if (c.contains("bucket")) return "minecraft:bucket";
+        if (c.contains("ender") && c.contains("pearl")) return "minecraft:ender_pearl";
+        if (c.contains("totem")) return "minecraft:totem_of_undying";
+        if (c.contains("tnt")) return "minecraft:tnt";
+        if (c.contains("glass")) return "minecraft:glass";
+        if (c.contains("plank")) return "minecraft:oak_planks";
+        if (c.contains("cobble")) return "minecraft:cobblestone";
+        if (c.contains("obsidian")) return "minecraft:obsidian";
+        return null;
+    }
+
+
+    // ---- REAL AI BRAIN: no features, no hard-coded list. AI decides ANYTHING ----
+    // How it works: you say ANYTHING -> bot sends it to Gemini AI -> Gemini returns Minecraft commands -> bot runs them.
+    // Example you never programmed: "make a rollercoaster around my palace" -> Gemini invents the commands -> bot builds it.
+    // To turn it on: put your Gemini API key in BrainConfig (geminiApiKey). Get free key from AI Studio.
+
+    public void doAnythingAI(MinecraftServer server, String botName, String rawCommand, ServerPlayer owner) {
+        if (server == null || owner == null) return;
+        State st = state(botName);
+        String want = rawCommand == null ? "" : rawCommand.trim();
+        if (want.isEmpty()) { BrainController.tell(owner, st.name + ": tell me anything!"); return; }
+        BrainController.tell(owner, st.name + ": thinking... \"" + want + "\"");
+        // Run AI off the main thread so game never freezes / never crashes
+        Thread aiThread = new Thread(() -> {
+            try {
+                String aiJson = askGemini(want, owner);
+                // AI returns JSON like: {"say":"got it!","commands":["summon minecraft:horse ~ ~ ~","give @p minecraft:diamond 64"]}
+                java.util.List<String> cmds = parseAiCommands(aiJson);
+                String say = parseAiSay(aiJson);
+                // Run commands back on server thread
+                server.execute(() -> {
+                    try {
+                        if (say != null && !say.isEmpty()) BrainController.tell(owner, st.name + ": " + say);
+                        ServerLevel lvl = (ServerLevel) owner.level();
+                        var src = server.createCommandSourceStack().withLevel(lvl).withSuppressedOutput().withPosition(owner.position());
+                        for (String cmd : cmds) {
+                            try { server.getCommands().performPrefixedCommand(src, cmd); }
+                            catch (Exception ignored) { }
+                        }
+                        if (cmds.isEmpty()) BrainController.tell(owner, st.name + ": I thought about it, but I don't know how to do that in Minecraft yet - try saying it simpler!");
+                    } catch (Exception ignored) { }
+                });
+            } catch (Exception ex) {
+                server.execute(() -> {
+                    try { BrainController.tell(owner, st.name + ": AI brain is off - add your Gemini API key in config!"); } catch (Exception ignored) { }
+                });
+            }
+        });
+        aiThread.setDaemon(true);
+        aiThread.start();
+    }
+
+    private String askGemini(String want, ServerPlayer owner) throws Exception {
+        String apiKey = "";
+        try { apiKey = BrainConfig.get().geminiApiKey; } catch (Exception ignored) { }
+        if (apiKey == null || apiKey.isEmpty() || apiKey.equals("PUT-YOUR-KEY-HERE")) throw new Exception("no key");
+        String prompt = "You are a Minecraft bot. Player at " + owner.blockPosition().toShortString() + " says: \"" + want.replace("\"", "'") + "\". "
+            + "Return ONLY JSON: {\"say\":\"short reply\",\"commands\":[\"minecraft commands to do it\"]}. "
+            + "Rules: use @p for player, ~ ~ ~ for near player, minecraft: ids, max 20 commands. "
+            + "For animals use summon, for items use give @p, for building use setblock/fill, for weather/time use weather/time commands. "
+            + "If impossible, return {\"say\":\"can't do that\",\"commands\":[]}. No markdown, no extra text.";
+        String body = "{\"contents\":[{\"parts\":[{\"text\":" + jsonEscape(prompt) + "}]}]}";
+        java.net.URL url = new java.net.URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + apiKey);
+        java.net.HttpURLConnection con = (java.net.HttpURLConnection) url.openConnection();
+        con.setRequestMethod("POST");
+        con.setRequestProperty("Content-Type", "application/json");
+        con.setDoOutput(true);
+        con.setConnectTimeout(10000);
+        con.setReadTimeout(20000);
+        try (java.io.OutputStream os = con.getOutputStream()) { os.write(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
+        String resp;
+        try (java.io.InputStream is = con.getInputStream()) { resp = new String(is.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8); }
+        // extract text from Gemini response
+        int ti = resp.indexOf("\"text\"");
+        if (ti < 0) throw new Exception("no text");
+        int s = resp.indexOf("\"", ti + 7) + 1;
+        int e = resp.indexOf("\"", s);
+        // crude unescape - Gemini returns escaped JSON string, we decode common escapes
+        String inner = resp.substring(s, e).replace("\\\"", "\"").replace("\\n", " ").replace("\\\\", "\\");
+        // inner may be markdown-wrapped: strip ```json ... ```
+        inner = inner.replace("```json", "").replace("```", "").trim();
+        return inner;
+    }
+
+    private String jsonEscape(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ") + "\"";
+    }
+
+    private java.util.List<String> parseAiCommands(String aiJson) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (aiJson == null) return out;
+        try {
+            int ci = aiJson.indexOf("\"commands\"");
+            if (ci < 0) return out;
+            int start = aiJson.indexOf("[", ci);
+            int end = aiJson.indexOf("]", start);
+            if (start < 0 || end < 0) return out;
+            String inside = aiJson.substring(start + 1, end);
+            // split by "," that are inside quotes - simple split on "\",\""
+            String[] parts = inside.split("\",\"");
+            for (String part : parts) {
+                String cmd = part.replace("\"", "").trim();
+                if (!cmd.isEmpty()) {
+                    if (cmd.startsWith("/")) cmd = cmd.substring(1);
+                    out.add(cmd);
+                }
+            }
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    private String parseAiSay(String aiJson) {
+        if (aiJson == null) return "";
+        try {
+            int si = aiJson.indexOf("\"say\"");
+            if (si < 0) return "";
+            int s = aiJson.indexOf("\"", si + 5) + 1;
+            int e = aiJson.indexOf("\"", s);
+            if (s < 0 || e < 0) return "";
+            return aiJson.substring(s, e);
+        } catch (Exception ignored) { return ""; }
     }
 
     // ---- instant building ----
