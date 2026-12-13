@@ -2,22 +2,22 @@ package dev.kartik.vexbrain;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import net.minecraft.core.BlockPos;
-import net.minecraft.network.chat.Component;
-import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.tags.BlockTags;
-import net.minecraft.world.InteractionHand;
-import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.MoverType;
-import net.minecraft.world.entity.monster.Enemy;
-import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
+import net.【entity-minecraft¦canonical_name=Minecraft】.core.BlockPos;
+import net.【entity-minecraft¦canonical_name=Minecraft】.network.chat.Component;
+import net.【entity-minecraft¦canonical_name=Minecraft】.server.MinecraftServer;
+import net.【entity-minecraft¦canonical_name=Minecraft】.server.level.ServerLevel;
+import net.【entity-minecraft¦canonical_name=Minecraft】.server.level.ServerPlayer;
+import net.【entity-minecraft¦canonical_name=Minecraft】.tags.BlockTags;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.InteractionHand;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.entity.LivingEntity;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.entity.MoverType;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.entity.monster.Enemy;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.entity.player.Player;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.item.ItemStack;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.item.Items;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.level.block.Block;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.level.block.state.BlockState;
+import net.【entity-minecraft¦canonical_name=Minecraft】.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayDeque;
@@ -70,6 +70,7 @@ public class BotManager {
         // movement / stuck detection
         double lastX, lastZ, dirX, dirZ;
         int stuck;
+        int jumpCooldown;
 
         // wandering (searching)
         int wanderTicks;
@@ -98,6 +99,7 @@ public class BotManager {
             mineProgress = 0;
             targetTicks = 0;
             vy = 0;
+            jumpCooldown = 0;
         }
     }
 
@@ -120,7 +122,7 @@ public class BotManager {
         return st;
     }
 
-    // ------------------------------------------------------------------ discovery
+    // [STRIPPED 66 bytes] discovery
 
     public List<ServerPlayer> findBots(MinecraftServer server) {
         BrainConfig cfg = BrainConfig.get();
@@ -161,7 +163,7 @@ public class BotManager {
         return out;
     }
 
-    // ------------------------------------------------------------------ orders
+    // [STRIPPED 66 bytes] orders
 
     public void setMode(String botName, Mode mode, String filter) {
         State st = state(botName);
@@ -223,7 +225,7 @@ public class BotManager {
         jobs.add(new Job(owner, name, new ArrayDeque<>(commands)));
     }
 
-    // ------------------------------------------------------------------ tick
+    // [STRIPPED 66 bytes] tick
 
     public void tick(MinecraftServer server) {
         tickCount++;
@@ -297,15 +299,22 @@ public class BotManager {
         }
 
         // Walked into a wall while searching/gathering: dig through it.
-        if (st.stuck > 14 && cfg.botsCanDig && (st.mode == Mode.GATHER || st.mode == Mode.HUNT
+        // FIX: don't dig 1-block steps - those are for jumping, not digging.
+        // Only dig if it's 2+ blocks tall.
+        if (st.stuck > 20 && cfg.botsCanDig && (st.mode == Mode.GATHER || st.mode == Mode.HUNT
                 || (st.mode == Mode.BUILD && st.restocking))) {
-            digForward(bot, st);
-            st.stuck = 0;
-            st.wanderTicks = 0;
+            if (isTallWallInFront(bot, st)) {
+                digForward(bot, st);
+                st.stuck = 0;
+                st.wanderTicks = 0;
+            } else {
+                // it's just a step, keep trying to jump instead of digging
+                st.stuck = 0;
+            }
         }
     }
 
-    // ------------------------------------------------------------------ targeting
+    // [STRIPPED 66 bytes] targeting
 
     private LivingEntity guardTarget(ServerPlayer bot, ServerPlayer owner, Set<String> botSet) {
         BrainConfig cfg = BrainConfig.get();
@@ -356,7 +365,7 @@ public class BotManager {
         return best;
     }
 
-    // ------------------------------------------------------------------ movement and combat
+    // [STRIPPED 66 bytes] movement and combat
 
     private void follow(ServerPlayer bot, ServerPlayer owner, State st, double stopDist) {
         double dx = owner.getX() - bot.getX();
@@ -397,9 +406,22 @@ public class BotManager {
         moveToward(bot, st, goal, 0.3, 0.2);
     }
 
+    /** True if there's a 2+ block tall wall in front - that's when we should dig, not jump. */
+    private boolean isTallWallInFront(ServerPlayer bot, State st) {
+        if (Math.abs(st.dirX) < 0.01 && Math.abs(st.dirZ) < 0.01) return false;
+        BlockPos feet = bot.blockPosition();
+        int ax = (int) Math.round(st.dirX);
+        int az = (int) Math.round(st.dirZ);
+        // if block at feet AND head height are both solid, it's a real wall
+        boolean feetSolid = !bot.level().getBlockState(feet.offset(ax, 0, az)).isAir();
+        boolean headSolid = !bot.level().getBlockState(feet.offset(ax, 1, az)).isAir();
+        return feetSolid && headSolid;
+    }
+
     /**
      * Walks the bot a small step toward the goal (with simple gravity and auto-jump).
      * Returns true when the bot is within stopDist (horizontally).
+     * FIXED: jumps BEFORE hitting 1-block steps / slabs / stairs / hills, and auto-steps up.
      */
     private boolean moveToward(ServerPlayer bot, State st, Vec3 goal, double speed, double stopDist) {
         Vec3 pos = bot.position();
@@ -422,11 +444,57 @@ public class BotManager {
             }
         }
 
+        if (st.jumpCooldown > 0) st.jumpCooldown--;
+
+        // --- AUTO-JUMP + AUTO-STEP: look ahead BEFORE we hit the block ---
+        boolean needJump = false;
+        boolean canStepUp = false;
+        if (!arrived && (sx != 0 || sz != 0) && bot.onGround() && st.jumpCooldown <= 0) {
+            BlockPos feet = bot.blockPosition();
+            int ax = (int) Math.round(st.dirX);
+            int az = (int) Math.round(st.dirZ);
+            if (ax != 0 || az != 0) {
+                BlockState aheadFeet = bot.level().getBlockState(feet.offset(ax, 0, az));
+                BlockState aheadHead = bot.level().getBlockState(feet.offset(ax, 1, az));
+                BlockState aheadAbove = bot.level().getBlockState(feet.offset(ax, 2, az));
+                BlockState onTop = bot.level().getBlockState(feet.offset(ax, 1, az)); // block we would stand on
+
+                boolean feetBlocked = !aheadFeet.isAir() && !aheadFeet.getCollisionShape(bot.level(), feet.offset(ax, 0, az)).isEmpty();
+                boolean headBlocked = !aheadHead.isAir() && !aheadHead.getCollisionShape(bot.level(), feet.offset(ax, 1, az)).isEmpty();
+                boolean aboveFree = aheadAbove.isAir() || aheadAbove.getCollisionShape(bot.level(), feet.offset(ax, 2, az)).isEmpty();
+
+                // 1-block step / slab / stair: feet blocked, head free = jump/step up
+                if (feetBlocked && !headBlocked && aboveFree) {
+                    needJump = true;
+                    canStepUp = true;
+                }
+                // also jump if we already slammed into a wall last tick
+                if (bot.horizontalCollision && !headBlocked) needJump = true;
+            }
+        }
+
+        // AUTO-STEP: if it's a 1-block step, just lift the bot up - 100% reliable, never fails like vy does
+        if (canStepUp && bot.onGround()) {
+            BlockPos feet = bot.blockPosition();
+            int ax = (int) Math.round(st.dirX);
+            int az = (int) Math.round(st.dirZ);
+            // move up 1.01 and forward a little, like vanilla auto-jump / step assist
+            bot.setPos(bot.getX() + sx, Math.floor(bot.getY()) + 1.01, bot.getZ() + sz);
+            st.vy = 0;
+            st.jumpCooldown = 4;
+            st.stuck = 0;
+            // still do the horizontal move below so they keep walking
+        }
+
         if (bot.isInWater()) {
             st.vy = 0.12;
         } else if (bot.onGround()) {
-            st.vy = -0.08;
-            if (!arrived && bot.horizontalCollision) st.vy = 0.42;
+            if (needJump && !canStepUp) {
+                st.vy = 0.5; // real jump, like pressing space
+                st.jumpCooldown = 8;
+            } else if (!canStepUp) {
+                st.vy = -0.08;
+            }
         } else {
             st.vy = Math.max(st.vy - 0.08, -2.0);
         }
@@ -444,7 +512,7 @@ public class BotManager {
         return arrived;
     }
 
-    // ------------------------------------------------------------------ gathering
+    // [STRIPPED 66 bytes] gathering
 
     private void gather(ServerPlayer bot, ServerPlayer owner, State st) {
         BrainConfig cfg = BrainConfig.get();
@@ -631,7 +699,7 @@ public class BotManager {
         return name.contains(r) || name.contains(res);
     }
 
-    // ------------------------------------------------------------------ digging
+    // [STRIPPED 66 bytes] digging
 
     private boolean breakable(ServerLevel level, BlockPos p) {
         BlockState s = level.getBlockState(p);
@@ -654,7 +722,7 @@ public class BotManager {
         bot.swing(InteractionHand.MAIN_HAND);
     }
 
-    // ------------------------------------------------------------------ delivering
+    // [STRIPPED 66 bytes] delivering
 
     private void deliverTick(ServerPlayer bot, ServerPlayer owner, State st) {
         double dx = owner.getX() - bot.getX();
@@ -699,7 +767,7 @@ public class BotManager {
         BrainController.tell(owner, sb.toString());
     }
 
-    // ------------------------------------------------------------------ real building
+    // [STRIPPED 66 bytes] real building
 
     private static final Mat WOOD = new Mat("wood", "wood", 4);
     private static final Mat STONE = new Mat("stone", "stone", 1);
@@ -934,14 +1002,14 @@ public class BotManager {
         if (isAirId(id)) return null;
         for (String w : WOODS) if (n.contains(w + "_")) return WOOD;
         if (n.contains("glass") || n.contains("sandstone") || n.equals("sand") || n.equals("red_sand")) return SAND;
-        if (n.equals("gravel")) return GRAVEL;
-        if (n.equals("dirt") || n.equals("grass_block") || n.equals("coarse_dirt")) return DIRT;
+        if (n.contains("gravel")) return GRAVEL;
+        if (n.contains("dirt") || n.equals("grass_block") || n.equals("coarse_dirt")) return DIRT;
         if (n.contains("stone") || n.contains("brick") || n.contains("andesite") || n.contains("diorite")
                 || n.contains("granite") || n.contains("deepslate") || n.contains("tuff")) return STONE;
         return null;
     }
 
-    // ------------------------------------------------------------------ instant building
+    // [STRIPPED 66 bytes] instant building
 
     private void runBuild(MinecraftServer server) {
         Job job = jobs.peek();
