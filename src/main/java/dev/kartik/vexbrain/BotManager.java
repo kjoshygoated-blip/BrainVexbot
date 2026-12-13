@@ -443,11 +443,9 @@ public class BotManager {
             }
         }
         // V6 REAL JUMP FOR FAKE PLAYERS: ServerPlayer bots ignore vy, so we force it 3 ways
-        // 1) vanilla jump()  2) setJumping(true)  3) teleport-step up 1 block as backup - one of them WILL work
+        // 1) setJumping(true) - presses Space  2) teleport-step up 1 block as backup - one of them WILL work
         if ((canStepUp || needJump || bot.horizontalCollision) && st.jumpCooldown <= 0) {
             try { bot.setJumping(true); } catch (Exception ignored) { }
-            try { bot.jump(); } catch (Exception ignored) { }
-            try { bot.getJumpControl().jump(); } catch (Exception ignored) { }
             // Backup that ALWAYS works even if physics ignores jump: lift him up 1 block
             // Only if space above is free, so he doesn't get stuck in a ceiling
             try {
@@ -481,7 +479,7 @@ public class BotManager {
         double mz = bot.getZ() - st.lastZ;
         st.lastX = bot.getX();
         st.lastZ = bot.getZ();
-        if (!arrived && (sx != 0 || sz != 0) && (mx * mx + mz * mz) < 0.0009) { st.stuck++; if (st.stuck > 5 && bot.onGround() && st.jumpCooldown <= 0) { try { bot.setJumping(true); bot.jump(); bot.setPos(bot.getX(), Math.floor(bot.getY()) + 1.01, bot.getZ()); st.jumpCooldown = 6; } catch (Exception ignored) { } } }
+        if (!arrived && (sx != 0 || sz != 0) && (mx * mx + mz * mz) < 0.0009) { st.stuck++; if (st.stuck > 5 && bot.onGround() && st.jumpCooldown <= 0) { try { bot.setJumping(true); bot.setPos(bot.getX(), Math.floor(bot.getY()) + 1.01, bot.getZ()); st.jumpCooldown = 6; } catch (Exception ignored) { } } }
         else st.stuck = 0;
         return arrived;
     }
