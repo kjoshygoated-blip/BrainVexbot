@@ -442,14 +442,26 @@ public class BotManager {
                 if (bot.horizontalCollision && !headBlocked) needJump = true;
             }
         }
-        if (canStepUp && bot.onGround()) {
-            BlockPos feet = bot.blockPosition();
-            int ax = (int) Math.round(st.dirX);
-            int az = (int) Math.round(st.dirZ);
-            bot.setPos(bot.getX() + sx, Math.floor(bot.getY()) + 1.01, bot.getZ() + sz);
-            st.vy = 0;
-            st.jumpCooldown = 4;
+        // V6 REAL JUMP FOR FAKE PLAYERS: ServerPlayer bots ignore vy, so we force it 3 ways
+        // 1) vanilla jump()  2) setJumping(true)  3) teleport-step up 1 block as backup - one of them WILL work
+        if ((canStepUp || needJump || bot.horizontalCollision) && st.jumpCooldown <= 0) {
+            try { bot.setJumping(true); } catch (Exception ignored) { }
+            try { bot.jump(); } catch (Exception ignored) { }
+            try { bot.getJumpControl().jump(); } catch (Exception ignored) { }
+            // Backup that ALWAYS works even if physics ignores jump: lift him up 1 block
+            // Only if space above is free, so he doesn't get stuck in a ceiling
+            try {
+                BlockPos feet = bot.blockPosition();
+                BlockState above1 = bot.level().getBlockState(feet.above(1));
+                BlockState above2 = bot.level().getBlockState(feet.above(2));
+                if (above1.isAir() && above2.isAir()) {
+                    bot.setPos(bot.getX() + sx, Math.floor(bot.getY()) + 1.01, bot.getZ() + sz);
+                }
+            } catch (Exception ignored) { }
+            st.vy = 0.5;
+            st.jumpCooldown = 6;
             st.stuck = 0;
+            try { bot.setJumping(false); } catch (Exception ignored) { }
         }
         if (bot.isInWater()) {
             st.vy = 0.12;
@@ -469,7 +481,7 @@ public class BotManager {
         double mz = bot.getZ() - st.lastZ;
         st.lastX = bot.getX();
         st.lastZ = bot.getZ();
-        if (!arrived && (sx != 0 || sz != 0) && (mx * mx + mz * mz) < 0.0009) st.stuck++;
+        if (!arrived && (sx != 0 || sz != 0) && (mx * mx + mz * mz) < 0.0009) { st.stuck++; if (st.stuck > 5 && bot.onGround() && st.jumpCooldown <= 0) { try { bot.setJumping(true); bot.jump(); bot.setPos(bot.getX(), Math.floor(bot.getY()) + 1.01, bot.getZ()); st.jumpCooldown = 6; } catch (Exception ignored) { } } }
         else st.stuck = 0;
         return arrived;
     }
