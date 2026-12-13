@@ -18,7 +18,7 @@ public class BrainConfig {
 
     /** Google AI Studio key. You can also use the GEMINI_API_KEY environment variable. */
     public String apiKey = "PASTE_YOUR_GOOGLE_AI_STUDIO_KEY_HERE";
-    public String model = "gemini-2.5-flash";
+    public String model = "gemini-3.5-flash-lite";
 
     /** Players the brain obeys. Empty = the first player who talks to the brain becomes the owner. */
     public List<String> owners = new ArrayList<>();
@@ -26,7 +26,7 @@ public class BrainConfig {
     /** If a chat message starts with one of these words, the brain listens. */
     public List<String> triggerWords = new ArrayList<>(List.of("bots", "bot", "vex", "vexbot", "brain"));
     /** true = send EVERY chat message of the owner to Gemini (uses a lot of API quota). */
-    public boolean listenToAll = false;
+    public boolean listenToAll = true;
 
     /** Names of bot players (add with /brain bot add <name>). */
     public List<String> botNames = new ArrayList<>();
@@ -35,7 +35,19 @@ public class BrainConfig {
 
     public boolean allowAttackPlayers = true;
     public int guardRadius = 16;
-    public int huntRadius = 24;
+    public int huntRadius = 64;
+
+    /** Bots dig through walls that block them while hunting or gathering. */
+    public boolean botsCanDig = true;
+    /** After gathering, bots walk to you and hand over what they collected. */
+    public boolean autoDeliver = true;
+    /** How far (blocks) bots look for blocks to mine around themselves. */
+    public int gatherRadius = 20;
+    /** How far from you bots may wander while searching. */
+    public int roamRadius = 150;
+    /** Give up searching after this many ticks (2400 = 2 minutes). */
+    public int searchGiveUpTicks = 2400;
+
     public int maxBuildCommands = 300;
     public int buildCommandsPerTick = 2;
     public int historyTurns = 6;
