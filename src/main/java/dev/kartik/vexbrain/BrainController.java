@@ -49,7 +49,7 @@ public class BrainController {
             - {"do":"goto","bots":["all"],"x":0,"y":64,"z":0}        walk to coordinates
             - {"do":"stop","bots":["all"]}                           stand still
             - {"do":"vexbot","command":"spawn"}                      run the command "/vexbot <command>" for the owner. Allowed first words: %ALLOWED%
-            - {"do":"build","name":"small house","distance":8,"ops":[ ... ]}   build something with blocks
+            - {"do":"build","name":"small house","distance":8,"bots":["all"],"ops":[ ... ]}   the bots build it FOR REAL like players: they walk to the spot, place the blocks one by one and, when they run out, they go and chop wood / mine stone themselves to get more. Add "instant":true ONLY if the owner asks to build it instantly / with commands
 
             Build rules:
             - Build ops are relative to an ORIGIN that is "distance" blocks in front of the owner, at the owner's feet level.
@@ -60,6 +60,7 @@ public class BrainController {
               or {"op":"set","at":[dx,dy,dz],"block":"minecraft:oak_door[half=lower,facing=south]"}.
             - Use real block ids with the minecraft: prefix. Use minecraft:air to carve out windows and doors.
             - Order: floor, walls, roof, then details. Maximum 120 ops. Never use command blocks.
+            - Bots can only collect: wood (oak/spruce/birch... planks, doors, fences, logs), stone (cobblestone, stone bricks, stone), sand (also used for glass), dirt, gravel. Prefer those blocks (oak_planks, cobblestone, glass_pane, oak_door) so the bots can get the materials themselves. Other blocks (torches, beds, wool...) are placed for free.
 
             Rules:
             - If the owner is just chatting, reply with "say" and an empty actions list.
@@ -346,6 +347,83 @@ public class BrainController {
         int oz = bp.getZ() + dir.getStepZ() * dist;
 
         if (!a.has("ops") || !a.get("ops").isJsonArray()) return;
+
+        boolean instant = a.has("instant") && a.get("instant").isJsonPrimitive()
+                && "true".equalsIgnoreCase(a.get("instant").getAsString());
+        List<String> builders = (instant || !cfg.realBuilding)
+                ? new ArrayList<>() : VexBrainMod.BOTS.resolve(server, a);
+
+        if (builders.isEmpty()) {
+            buildInstant(owner, a, name, ox, oy, oz, dist, notes);
+            if (!instant && cfg.realBuilding) notes.add("No bots to build with, so I built it instantly.");
+            return;
+        }
+
+        // expand the plan into single blocks (later ops overwrite earlier ones)
+        Map<String, BotManager.Placement> map = new LinkedHashMap<>();
+        boolean trimmed = false;
+        for (JsonElement e : a.getAsJsonArray("ops")) {
+            if (!e.isJsonObject()) continue;
+            JsonObject op = e.getAsJsonObject();
+            String kind = str(op, "op").toLowerCase(Locale.ROOT);
+            String block = str(op, "block").toLowerCase(Locale.ROOT);
+            if (!validBlock(block)) continue;
+
+            if (kind.equals("fill")) {
+                int[] f = triple(op.get("from"));
+                int[] t = triple(op.get("to"));
+                if (f == null || t == null) continue;
+                long vol = (long) (Math.abs(f[0] - t[0]) + 1) * (Math.abs(f[1] - t[1]) + 1) * (Math.abs(f[2] - t[2]) + 1);
+                if (vol > 8000) continue;
+                String mode = str(op, "mode").toLowerCase(Locale.ROOT);
+                boolean shell = mode.equals("hollow") || mode.equals("outline");
+                int x1 = Math.min(f[0], t[0]), x2 = Math.max(f[0], t[0]);
+                int y1 = Math.min(f[1], t[1]), y2 = Math.max(f[1], t[1]);
+                int z1 = Math.min(f[2], t[2]), z2 = Math.max(f[2], t[2]);
+                for (int y = y1; y <= y2; y++) {
+                    for (int x = x1; x <= x2; x++) {
+                        for (int z = z1; z <= z2; z++) {
+                            if (shell && !(x == x1 || x == x2 || y == y1 || y == y2 || z == z1 || z == z2)) continue;
+                            put(map, ox + x, oy + y, oz + z, block);
+                        }
+                    }
+                }
+            } else if (kind.equals("set")) {
+                int[] p = triple(op.get("at"));
+                if (p == null) continue;
+                put(map, ox + p[0], oy + p[1], oz + p[2], block);
+            }
+            if (map.size() > cfg.maxBuildBlocks) {
+                trimmed = true;
+                break;
+            }
+        }
+
+        List<BotManager.Placement> list = new ArrayList<>(map.values());
+        if (list.size() > cfg.maxBuildBlocks) list = new ArrayList<>(list.subList(0, cfg.maxBuildBlocks));
+        if (list.isEmpty()) {
+            notes.add("I couldn't make a valid build plan, try describing it again.");
+            return;
+        }
+        // build from the bottom up, like a player
+        list.sort(java.util.Comparator.comparingInt(BotManager.Placement::y));
+
+        VexBrainMod.BOTS.startRealBuild(name, list, builders);
+        notes.add(String.join(", ", builders) + " will build " + name + " (" + list.size()
+                + " blocks) " + dist + " blocks in front of you. They collect wood/stone themselves when they run out."
+                + (trimmed ? " (The plan was too big, I trimmed it.)" : ""));
+    }
+
+    private static void put(Map<String, BotManager.Placement> map, int x, int y, int z, String block) {
+        String key = x + "," + y + "," + z;
+        map.remove(key); // later ops go last
+        map.put(key, new BotManager.Placement(x, y, z, block));
+    }
+
+    /** Old behaviour: the server places everything at once with /fill and /setblock. */
+    private void buildInstant(ServerPlayer owner, JsonObject a, String name,
+                              int ox, int oy, int oz, int dist, List<String> notes) {
+        BrainConfig cfg = BrainConfig.get();
         List<String> cmds = new ArrayList<>();
         for (JsonElement e : a.getAsJsonArray("ops")) {
             if (cmds.size() >= cfg.maxBuildCommands) break;
